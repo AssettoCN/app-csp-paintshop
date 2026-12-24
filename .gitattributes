@@ -1,0 +1,6 @@
+# Keep upstream runtime and license bytes unchanged across checkouts.
+* -text
+/.github/** text eol=lf
+/.gitattributes text eol=lf
+/README.md text eol=lf
+/NOTICE.md text eol=lf

@@ -1,0 +1,87 @@
+name: 发布 OpenShelf 插件
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: 校验插件并生成安装包
+        shell: python {0}
+        run: |
+          import configparser
+          import hashlib
+          import os
+          from pathlib import Path
+          import re
+          import struct
+          import subprocess
+          import zipfile
+
+          app_id = 'csp-paintshop'
+          tag = os.environ['GITHUB_REF_NAME']
+          tracked = subprocess.check_output(['git', 'ls-files', '-z']).decode('utf-8').split('\0')
+          excluded = {'.github', '.gitattributes', '.gitignore', 'README.md', 'NOTICE.md'}
+          files = [Path(name) for name in tracked if name and Path(name).parts[0] not in excluded]
+          if any(path.is_symlink() or not path.is_file() for path in files):
+              raise SystemExit('安装包只能包含普通文件')
+
+          script = Path(f'{app_id}.lua')
+          for path in (Path('manifest.ini'), Path('icon.png'), Path('LICENSE'), script):
+              if path not in files or not path.stat().st_size:
+                  raise SystemExit(f'缺少文件或文件为空 {path}')
+          if [path for path in files if len(path.parts) == 1 and path.suffix == '.lua'] != [script]:
+              raise SystemExit('根目录需要且只能包含以应用 ID 命名的主脚本')
+
+          manifest = Path('manifest.ini').read_text(encoding='utf-8-sig')
+          ini = configparser.ConfigParser(interpolation=None, strict=False)
+          ini.read_string(manifest)
+          about = ini['ABOUT']
+          if not all(about.get(key, '').strip() for key in ('NAME', 'AUTHOR', 'DESCRIPTION', 'VERSION')):
+              raise SystemExit('请补全应用名、作者、简介和版本')
+          number = r'(?:0|[1-9][0-9]*)'
+          part = rf'(?:{number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          semver = rf'{number}\.{number}\.{number}(?:-{part}(?:\.{part})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+          if not re.fullmatch(semver, about['VERSION']) or tag != 'v' + about['VERSION']:
+              raise SystemExit('标签必须为 v 加上清单中的语义版本号')
+          if not re.search(r'(?m)^\[WINDOW_[^\]]+\]', manifest):
+              raise SystemExit('根清单需要窗口定义')
+
+          icon = Path('icon.png').read_bytes()
+          if not icon.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR') or len(icon) < 33:
+              raise SystemExit('icon.png 需要使用 PNG 格式')
+          width, height = struct.unpack('>II', icon[16:24])
+          if width != height or not 64 <= width <= 512 or len(icon) > 256 * 1024:
+              raise SystemExit('图标必须为 64–512 像素的正方形，且不超过 256 KB')
+
+          output = Path(os.environ['RUNNER_TEMP']) / 'release'
+          output.mkdir(exist_ok=True)
+          package = output / f'{app_id}-{tag}.zip'
+          with zipfile.ZipFile(package, 'w') as archive:
+              for path in files:
+                  entry = zipfile.ZipInfo(f'apps/lua/{app_id}/{path.as_posix()}')
+                  entry.create_system = 3
+                  entry.external_attr = 0o100644 << 16
+                  archive.writestr(entry, path.read_bytes(), zipfile.ZIP_DEFLATED, 9)
+          digest = hashlib.sha256(package.read_bytes()).hexdigest()
+          sums = f'{digest}  {package.name}\n# {package.stat().st_size} bytes\n'
+          (output / 'SHA256SUMS.txt').write_text(sums, encoding='utf-8', newline='\n')
+          print(sums, end='')
+
+      - name: 创建 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes "将下方插件 ZIP 解压到神力科莎根目录。SHA256SUMS.txt 提供校验值和文件字节数。" \
+            "$RUNNER_TEMP"/release/*.zip "$RUNNER_TEMP/release/SHA256SUMS.txt"
